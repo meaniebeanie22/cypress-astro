@@ -16,8 +16,7 @@
 use async_trait::async_trait;
 use canonical_error::{CanonicalError, CanonicalErrorCode};
 use cedar_elements::imu_trait::{
-    AccelData, GyroData, HorizonCoordinates, ImuState, ImuTrait, TrackerState,
-    TransformCalibration, ZeroBias,
+    AccelData, GyroData, HorizonCoordinates, ImuState, ImuTrait, TapCallback, TrackerState, TransformCalibration, ZeroBias,
 };
 use quadrature_decoder::{IncrementalDecoder, QuadStep};
 use rppal::gpio::{Gpio, InputPin, Trigger};
@@ -584,6 +583,15 @@ impl ImuTrait for EncoderTracker {
     fn save_state(&self) -> Result<(), CanonicalError> {
         Ok(())
     }
+
+    // Registers the callback invoked for each detected tap, replacing any
+    // previous one; None removes it. See TapCallback for its constraints.
+    fn set_tap_callback(&self, _callback: Option<TapCallback>) {}
+
+    // Sets how light a tap is detected, from 0 (least sensitive: firm taps
+    // only) to 1 (most sensitive); values outside are clamped. The initial
+    // sensitivity is 2/3.
+    async fn set_tap_sensitivity(&self, _sensitivity: f64) {}
 }
 
 // ---------------------------------------------------------------------------
