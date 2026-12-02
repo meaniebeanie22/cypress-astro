@@ -6,8 +6,8 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1"
 canonical-error = "0.1"
-cedar-elements = { path = "../../cedar-server/elements" }
-cedar-server = { path = "../../cedar-server/server" }
+cedar-elements = { path = "../../../cedar-server/elements" }
+cedar-server = { path = "../../../cedar-server/server" }
 chrono = "0.4.38"
 log = "0.4.33"
 reqwest = { version = "0.13.4", features = ["blocking"] }

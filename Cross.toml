@@ -1,0 +1,18 @@
+[build]
+default-target = "aarch64-unknown-linux-gnu"
+
+[build.env]
+volumes = ["TELESCOPE_ROOT=/home/Patrick/telescope"]
+
+[target.aarch64-unknown-linux-gnu]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main"
+pre-build = [
+  'dpkg --add-architecture $CROSS_DEB_ARCH',
+  'apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg',
+  'install -d /usr/share/keyrings && curl -fsSL https://archive.raspberrypi.org/debian/raspberrypi.gpg.key | gpg --dearmor -o /usr/share/keyrings/raspberrypi.gpg && echo "deb [arch=$CROSS_DEB_ARCH signed-by=/usr/share/keyrings/raspberrypi.gpg] https://archive.raspberrypi.com/debian/ bookworm main" > /etc/apt/sources.list.d/raspi.list',
+  'printf "Package: *\nPin: origin archive.raspberrypi.com\nPin-Priority: 100\n\nPackage: libcamera* libpisp*\nPin: origin archive.raspberrypi.com\nPin-Priority: 600\n" > /etc/apt/preferences.d/raspi',
+  'apt-get update',
+  'apt-get -o APT::Get::Never-Include-Phased-Updates=true install -y --no-install-recommends build-essential pkg-config protobuf-compiler cmake nasm clang zstd libssl-dev:$CROSS_DEB_ARCH libdbus-1-dev:$CROSS_DEB_ARCH libjpeg-dev:$CROSS_DEB_ARCH zlib1g-dev:$CROSS_DEB_ARCH libprotobuf-dev:$CROSS_DEB_ARCH libcamera-dev:$CROSS_DEB_ARCH',
+  'dpkg -l libcamera-dev:$CROSS_DEB_ARCH | grep -q "+rpt" || (echo "ERROR: libcamera-dev is not the Raspberry Pi build" >&2; apt-cache policy libcamera-dev:$CROSS_DEB_ARCH >&2; exit 1)',
+  'rm -rf /var/lib/apt/lists/*',
+]
