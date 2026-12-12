@@ -13,5 +13,6 @@ log = "0.4.29"
 pico-args = "0.5.0"
 tokio = { version = "1.0", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "signal", "fs"] }
 rppal = { version = "0.22.1", features = ["embedded-hal"] }
+olive-imu = { git = "https://github.com/oakamil/olive-solve.git" }
 nalgebra = "0.35.0"
 quadrature-decoder = "0.2.0"

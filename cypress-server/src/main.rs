@@ -27,6 +27,7 @@ use cedar_server::cedar_server::server_main;
 use cypress_catalog::CypressCatalog;
 
 use std::arch::aarch64::*;
+use cedar_camera::raw_convert::RawLayout::{self, Compact10, CsiPacked10, CsiPacked12, Raw8, Word16High, Word16Low10, Word16Low12};
 
 unsafe fn unpack_neon(s_ptr: *const u8, d_ptr: *mut u8, total_pixels: usize) -> (usize, usize) {
     unsafe {
@@ -110,10 +111,22 @@ fn convert_to_8bit_optimized(
     binned_data: &mut [u8],
     width: usize,
     height: usize,
-    is_10_bit: bool,
-    is_12_bit: bool,
-    is_packed: bool,
+    // V RawLayout
+    //is_10_bit: bool,
+    //is_12_bit: bool,
+    //is_packed: bool,
+    layout: RawLayout,
 ) {
+    let (is_10_bit, is_12_bit, is_packed) = match layout {
+        Raw8 => (false, false, false),
+        CsiPacked10 => (true, false, true),
+        CsiPacked12 => (false, true, true),
+        Word16Low10 => (true, false, false),
+        Word16Low12 => (false, true, false),
+        Word16High => (false, false, false),
+        Compact10 => (true, false, true), //unsure, will have to check
+    };
+
     let out_width = width / 2;
     let out_height = height / 2;
 
@@ -373,7 +386,7 @@ fn custom_rotate_image_and_crop(image: &GrayImage, rotator: &ImageRotator) -> Gr
 }
 
 fn main() {
-    cedar_camera::rpi_camera::set_converter(convert_to_8bit_optimized);
+    cedar_camera::raw_convert::set_converter(convert_to_8bit_optimized);
     cedar_elements::image_utils::set_rotate_crop_fn(custom_rotate_image_and_crop);
 
     std::thread::spawn(|| {
@@ -649,7 +662,7 @@ fn main() {
                 log::warn!("No IMU sensor found on standard I2C addresses. Running without IMU.");
             }
             IMU_PROBING_COMPLETE.store(true, std::sync::atomic::Ordering::Release);
-            (Some(catalog_arc), None, imu, None, Some(solver_arc))
+            (Some(catalog_arc), None, imu, None, Some(solver_arc), None)
         },
         Some(2),
         Some("Cypress"),

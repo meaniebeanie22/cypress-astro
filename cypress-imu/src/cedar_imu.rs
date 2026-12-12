@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
+use olive_imu::Imu;
 
 use pointing_model::{CalibrationPoint, PointingModel};
 
@@ -209,7 +210,7 @@ fn seed_decoder(decoder: &mut Decoder, a: bool, b: bool) {
 // The tracker struct.
 // ---------------------------------------------------------------------------
 
-pub struct EncoderTracker {
+pub struct CedarImuWrapper {
     /// Parked here by `new()`, then moved out into the interrupt thread by
     /// `start()`. After that this is `None`. Order: A clk, A dt, B clk, B dt.
     pins: Mutex<Option<(Gpio, [InputPin; 4])>>,
@@ -222,10 +223,13 @@ pub struct EncoderTracker {
     model: Mutex<Option<PointingModel>>,
     /// Tells the interrupt thread to keep going (true) or exit (false).
     running: Arc<AtomicBool>,
+    /// for compat, unused
+    pub engine: Arc<Imu>,
+    pub model_name: String,
 }
 
-impl EncoderTracker {
-    pub fn new() -> EncoderTracker {
+impl CedarImuWrapper {
+    pub fn new(engine: Arc<Imu>, model_name: String) -> Self {
         let gpio = Gpio::new().expect("Couldn't init a gpio");
         let pins = [
             make_pin(&gpio, ENCODER_PINS.0),
@@ -234,7 +238,7 @@ impl EncoderTracker {
             make_pin(&gpio, ENCODER_PINS.3),
         ];
 
-        EncoderTracker {
+        Self {
             pins: Mutex::new(Some((gpio, pins))),
             movement: Arc::new(Mutex::new(MovementState::default())),
             platesolve_data: Mutex::new(VecDeque::with_capacity(
@@ -242,7 +246,19 @@ impl EncoderTracker {
             )),
             model: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
+            // for compat
+            engine, model_name
         }
+    }
+
+    // Discards all calibration state. The raw movement history is a
+    // measurement, not calibration, so it stays.
+    async fn reset(&self) {
+        *self.model.lock().expect("Couldn't reset pointing model") = None;
+        self.platesolve_data
+            .lock()
+            .expect("Couldn't reset platesolve_data")
+            .clear();
     }
 
     /// Fits the pointing model to the stored solves and caches it. Lock order
@@ -282,7 +298,7 @@ impl EncoderTracker {
 }
 
 /// When the tracker is dropped, tell the interrupt thread to exit.
-impl Drop for EncoderTracker {
+impl Drop for CedarImuWrapper {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
     }
@@ -384,13 +400,13 @@ fn interrupt_loop(
 // ---------------------------------------------------------------------------
 
 #[async_trait]
-impl ImuTrait for EncoderTracker {
+impl ImuTrait for CedarImuWrapper {
     // Spawns the interrupt thread. Moves the pins into it.
     fn start(&self) {
         let Some((gpio, pins)) =
             self.pins.lock().expect("pins mutex poisoned").take()
         else {
-            log::warn!("EncoderTracker::start() called more than once");
+            log::warn!("CedarImuWrapper::start() called more than once");
             return;
         };
 
@@ -402,6 +418,19 @@ impl ImuTrait for EncoderTracker {
             .name("encoder-irq".into())
             .spawn(move || interrupt_loop(gpio, pins, movement, running))
             .expect("Couldn't spawn the encoder interrupt thread");
+    }
+
+    // Discards the calibration state obtained during this session. Saved
+    // calibration state is kept and applies again.
+    async fn clear_session_calibration(&self) {
+        self::reset();
+    }
+
+    // Discards all calibration state, including saved calibration state, so
+    // that calibration starts over from scratch.
+    async fn discard_calibration(&self) -> Result<(), CanonicalError> {
+        self::reset();
+        Ok(())
     }
 
     // Looks up the encoder counts at the time of the solve.
@@ -460,16 +489,6 @@ impl ImuTrait for EncoderTracker {
     // No plate solution is available. This is either due to visual obstruction
     // (clouds, etc) or platform motion preventing star detection.
     async fn report_camera_pointing_lost(&self) {}
-
-    // Discards all calibration state. The raw movement history is a
-    // measurement, not calibration, so it stays.
-    async fn reset(&self) {
-        *self.model.lock().expect("Couldn't reset pointing model") = None;
-        self.platesolve_data
-            .lock()
-            .expect("Couldn't reset platesolve_data")
-            .clear();
-    }
 
     async fn get_estimated_camera_pointing(
         &self,
@@ -577,7 +596,7 @@ impl ImuTrait for EncoderTracker {
     }
 
     fn get_model(&self) -> String {
-        String::from("EncoderTracker")
+        String::from("CedarImuWrapper")
     }
 
     fn save_state(&self) -> Result<(), CanonicalError> {

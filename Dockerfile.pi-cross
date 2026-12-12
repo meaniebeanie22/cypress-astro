@@ -1,0 +1,198 @@
+# Debian bookworm cross-build image for Raspberry Pi OS (64-bit, bookworm).
+# Sysroot-based: no arm64 multiarch, no dpkg Breaks deadlock.
+# arm64 .deb packages (including libcamera from the Pi repo) are extracted
+# into /sysroot and used via --sysroot and PKG_CONFIG_SYSROOT_DIR.
+FROM debian:bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 1. Host tools + aarch64 cross toolchain.
+#    libprotobuf-dev provides the well-known .proto files (duration.proto
+#    etc.) that protobuf-compiler's protoc needs at build time.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg git file dpkg-dev \
+      build-essential pkg-config cmake clang libclang-dev \
+      protobuf-compiler libprotobuf-dev zstd \
+      gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+ && rm -rf /var/lib/apt/lists/*
+
+# 2. Raspberry Pi apt repo (arm64 only) + Debian arm64 index.
+RUN install -d /usr/share/keyrings \
+ && curl -fsSL https://archive.raspberrypi.org/debian/raspberrypi.gpg.key \
+      | gpg --dearmor -o /usr/share/keyrings/raspberrypi.gpg \
+ && echo "deb [arch=arm64 signed-by=/usr/share/keyrings/raspberrypi.gpg] https://archive.raspberrypi.com/debian/ bookworm main" \
+      > /etc/apt/sources.list.d/raspi.list \
+ && echo "deb [arch=arm64] http://deb.debian.org/debian bookworm main" \
+      > /etc/apt/sources.list.d/debian-arm64.list \
+ && echo "deb [arch=arm64] http://deb.debian.org/debian bookworm-updates main" \
+      >> /etc/apt/sources.list.d/debian-arm64.list \
+ && echo "deb [arch=arm64] http://deb.debian.org/debian-security bookworm-security main" \
+      >> /etc/apt/sources.list.d/debian-arm64.list
+
+# 3. Build the sysroot. Includes DT_NEEDED chains of libcamera:
+#      libcamera -> libpisp -> libboost-log/thread/filesystem/regex/...
+#      libcamera -> libsystemd -> libcap2, libgcrypt20, liblz4-1, libzstd1
+RUN mkdir -p /sysroot /tmp/debs \
+ && apt-get update \
+ && cd /tmp/debs \
+ && apt-get download \
+      libc6:arm64 libc6-dev:arm64 \
+      zlib1g:arm64 zlib1g-dev:arm64 \
+      libssl3:arm64 libssl-dev:arm64 \
+      libdbus-1-3:arm64 libdbus-1-dev:arm64 \
+      libjpeg62-turbo:arm64 libjpeg62-turbo-dev:arm64 \
+      libprotobuf32:arm64 libprotobuf-dev:arm64 \
+      libudev1:arm64 libudev-dev:arm64 \
+      libsystemd0:arm64 \
+      libgcc-s1:arm64 libstdc++6:arm64 \
+      libgnutls30:arm64 libnettle8:arm64 libhogweed6:arm64 \
+      libp11-kit0:arm64 libtasn1-6:arm64 \
+      libidn2-0:arm64 libunistring2:arm64 libffi8:arm64 \
+      libgmp10:arm64 liblzma5:arm64 libbz2-1.0:arm64 \
+      libelf1:arm64 libdw1:arm64 libnuma1:arm64 \
+      libyaml-0-2:arm64 libyuv0:arm64 libpisp1:arm64 \
+      liblttng-ust1:arm64 liblttng-ust-ctl5:arm64 liblttng-ust-common1:arm64 \
+      libicu72:arm64 \
+      libsqlite3-0:arm64 libsqlite3-dev:arm64 \
+      linux-libc-dev:arm64 \
+      libboost-atomic1.74.0:arm64 libboost-chrono1.74.0:arm64 \
+      libboost-date-time1.74.0:arm64 libboost-filesystem1.74.0:arm64 \
+      libboost-log1.74.0:arm64 libboost-program-options1.74.0:arm64 \
+      libboost-regex1.74.0:arm64 libboost-serialization1.74.0:arm64 \
+      libboost-system1.74.0:arm64 libboost-thread1.74.0:arm64 \
+      libcap2:arm64 libdrm2:arm64 \
+      libgcrypt20:arm64 libgpg-error0:arm64 \
+      liblz4-1:arm64 libzstd1:arm64 \
+ && for d in *.deb; do dpkg-deb -x "$d" /sysroot; done \
+ && rm -rf /tmp/debs
+
+# 4. Replace the libc.so linker script with a plain symlink to libc.so.6.
+RUN if [ -f /sysroot/usr/lib/aarch64-linux-gnu/libc.so ]; then \
+      cd /sysroot/usr/lib/aarch64-linux-gnu && \
+      rm -f libc.so && \
+      ln -s ../../../lib/aarch64-linux-gnu/libc.so.6 libc.so; \
+    fi
+
+# 5. Overlay the Pi repo's libcamera on top of the sysroot.
+RUN printf '%s\n' \
+      'Package: libcamera*' \
+      'Pin: origin archive.raspberrypi.com' \
+      'Pin-Priority: 1001' \
+      > /etc/apt/preferences.d/pi-libcamera \
+ && mkdir -p /tmp/pi-debs \
+ && cd /tmp/pi-debs \
+ && apt-get download \
+      libcamera-dev:arm64 libcamera0.5:arm64 libcamera-ipa:arm64 \
+ && for d in *.deb; do dpkg-deb -x "$d" /sysroot; done \
+ && dpkg-deb -f libcamera-dev*.deb Version | grep -q '+rpt' \
+ && rm -rf /tmp/pi-debs \
+ && rm -rf /var/lib/apt/lists/*
+
+# 6. Fix pkg-config files in the sysroot.
+RUN find /sysroot/usr/lib/aarch64-linux-gnu/pkgconfig \
+         /sysroot/usr/share/pkgconfig \
+         -name '*.pc' -exec sed -i 's|^prefix=/usr|prefix=/sysroot/usr|' {} + 2>/dev/null || true
+
+# 7. Remove static archives (dynamic PIE link only).
+RUN find /sysroot/usr/lib/aarch64-linux-gnu /sysroot/lib/aarch64-linux-gnu \
+         -maxdepth 1 -name '*.a' -delete
+
+# 8. Fix dev symlinks in the sysroot.
+#    - Rewrite dangling absolute links from dpkg-deb.
+#    - For each <name>.so and <name>.so.N link, find the real (non-symlink)
+#      file <name>.so.* and point the link at it relatively. Includes the
+#      DT_NEEDED names libudev.so.1, libsystemd.so.0, etc.
+#    - Never rewrite a name ending in .so.N onto itself (libssl.so.3 is
+#      the real versioned file on Debian).
+RUN set -e; \
+    dirs="/sysroot/usr/lib/aarch64-linux-gnu /sysroot/lib/aarch64-linux-gnu"; \
+    for link_name in \
+        libssl.so libcrypto.so libdbus-1.so libsqlite3.so \
+        libcamera.so libcamera-base.so \
+        libudev.so libudev.so.1 \
+        libsystemd.so libsystemd.so.0 \
+        libdw.so libdw.so.1 \
+        libelf.so libelf.so.1 \
+        libgnutls.so libgnutls.so.30 \
+        libnettle.so libnettle.so.8 \
+        libhogweed.so libhogweed.so.6 \
+        libp11-kit.so libp11-kit.so.0 \
+        libtasn1.so libtasn1.so.6 \
+        libidn2.so libidn2.so.0 \
+        libunistring.so libunistring.so.2 \
+        libffi.so libffi.so.8 \
+        libgmp.so libgmp.so.10 \
+        liblzma.so liblzma.so.5 \
+        libbz2.so libbz2.so.1.0 \
+        libyaml-0.so libyaml-0.so.2 \
+        libyuv.so libyuv.so.0 \
+        libpisp.so libpisp.so.1 \
+        liblttng-ust.so liblttng-ust.so.1 \
+        liblttng-ust-ctl.so liblttng-ust-ctl.so.5 \
+        liblttng-ust-common.so liblttng-ust-common.so.1 \
+        libnuma.so libnuma.so.1 \
+        libicuuc.so libicuuc.so.72 \
+        libicui18n.so libicui18n.so.72 \
+        libicudata.so libicudata.so.72 \
+        libjpeg.so libjpeg.so.62 \
+        libprotobuf.so libprotobuf.so.32 \
+        libprotobuf-lite.so libprotobuf-lite.so.32 \
+        libz.so libz.so.1 \
+        libstdc++.so libstdc++.so.6 \
+        libcap.so libcap.so.2 \
+        libgcrypt.so libgcrypt.so.20 \
+        libgpg-error.so libgpg-error.so.0 \
+        liblz4.so liblz4.so.1 \
+        libzstd.so libzstd.so.1 \
+        libdrm.so libdrm.so.2 \
+      ; do \
+        base="${link_name%%.so*}"; \
+        real=""; \
+        for d in $dirs; do \
+          for f in "$d/$base".so.*; do \
+            [ -e "$f" ] || continue; \
+            [ -L "$f" ] && continue; \
+            real="$f"; break 2; \
+          done; \
+        done; \
+        [ -n "$real" ] || continue; \
+        found=0; \
+        for d in $dirs; do \
+          if [ -e "$d/$link_name" ] || [ -L "$d/$link_name" ]; then \
+            rel=$(realpath --relative-to="$d" "$real"); \
+            ln -sfn "$rel" "$d/$link_name"; \
+            found=1; \
+          fi; \
+        done; \
+        if [ "$found" = 0 ]; then \
+          d=$(dirname "$real"); \
+          rel=$(realpath --relative-to="$d" "$real"); \
+          ln -sfn "$rel" "$d/$link_name"; \
+        fi; \
+      done
+
+# 9. Rust toolchain.
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+ && rustup target add aarch64-unknown-linux-gnu \
+ && chmod -R a+rX /opt/rustup /opt/cargo
+RUN mkdir -m 777 /cargo-home
+ENV CARGO_HOME=/cargo-home
+
+# 10. Cross-compilation environment pointing at the sysroot.
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_SYSROOT_DIR=/sysroot \
+    PKG_CONFIG_LIBDIR=/sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:/sysroot/usr/share/pkgconfig \
+    BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="-I/sysroot/usr/include/aarch64-linux-gnu -I/sysroot/usr/include" \
+    CFLAGS_aarch64_unknown_linux_gnu="--sysroot=/sysroot" \
+    CXXFLAGS_aarch64_unknown_linux_gnu="--sysroot=/sysroot" \
+    LDFLAGS_aarch64_unknown_linux_gnu="--sysroot=/sysroot -Wl,--dynamic-linker=/sysroot/lib/ld-linux-aarch64.so.1 -Wl,-rpath-link,/sysroot/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,/sysroot/lib/aarch64-linux-gnu" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-L native=/sysroot/lib/aarch64-linux-gnu -L native=/sysroot/usr/lib/aarch64-linux-gnu -C link-arg=-Wl,--dynamic-linker=/sysroot/lib/ld-linux-aarch64.so.1 -C link-arg=-Wl,-rpath-link,/sysroot/lib/aarch64-linux-gnu -C link-arg=-Wl,-rpath-link,/sysroot/usr/lib/aarch64-linux-gnu" \
+    PROTOC_INCLUDE=/usr/include
