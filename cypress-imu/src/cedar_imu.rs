@@ -423,13 +423,13 @@ impl ImuTrait for CedarImuWrapper {
     // Discards the calibration state obtained during this session. Saved
     // calibration state is kept and applies again.
     async fn clear_session_calibration(&self) {
-        self::reset();
+        self.reset().await;
     }
 
     // Discards all calibration state, including saved calibration state, so
     // that calibration starts over from scratch.
     async fn discard_calibration(&self) -> Result<(), CanonicalError> {
-        self::reset();
+        self.reset().await;
         Ok(())
     }
 
