@@ -1,0 +1,16 @@
+# BCM pin numbers: (encoder A clk, encoder A dt, encoder B clk, encoder B dt).
+# PLACEHOLDERS: BCM 0/1 are reserved and 2/3 are the I2C pins; pick free ones.
+# this file should be placed in /etc/encoders.toml
+
+[encoders]
+# Counts per full revolution, as the decoder reports them. With `QuadStep`
+# that is 4 x the encoder's pulses per revolution (1000 P/R -> 4000).
+ENCODER_COUNTS_PER_REV = 4000
+
+# Encoder 1 (alt)
+ENCODER_1_A = 17
+ENCODER_1_B = 27
+
+# Encoder 2 (az)
+ENCODER_2_A = 22
+ENCODER_2_B = 23

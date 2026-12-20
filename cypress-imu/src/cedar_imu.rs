@@ -21,6 +21,7 @@ use cedar_elements::imu_trait::{
 use quadrature_decoder::{IncrementalDecoder, QuadStep};
 use rppal::gpio::{Gpio, InputPin, Trigger};
 use std::collections::VecDeque;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -28,20 +29,12 @@ use std::time::{Duration, SystemTime};
 use olive_imu::Imu;
 
 use pointing_model::{CalibrationPoint, PointingModel};
+use toml::Table;
+use std::fs::File;
 
 // ---------------------------------------------------------------------------
 // Constants. Everything you might want to tune lives up here.
 // ---------------------------------------------------------------------------
-
-/// BCM pin numbers: (encoder A clk, encoder A dt, encoder B clk, encoder B dt).
-/// PLACEHOLDERS: BCM 0/1 are reserved and 2/3 are the I2C pins; pick free ones.
-const ENCODER_PINS: (u8, u8, u8, u8) = (5, 6, 13, 19);
-
-/// Counts per full revolution, as the decoder reports them. With `QuadStep`
-/// that is 4 x the encoder's pulses per revolution (1000 P/R -> 4000). If your
-/// "1000 count" is already counts after x4 decoding, set this to 1000.
-const COUNTS_PER_REV: i64 = 4000;
-
 /// The interrupt wait gives up after this long so the thread can notice that
 /// the tracker was dropped. It does not affect how fast edges are handled.
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
@@ -64,9 +57,8 @@ const REGRESSION_DATA_LEN: usize = 50;
 /// A fit worse than this (RMS, degrees) is logged as a warning.
 const WARN_FIT_RMS_DEG: f64 = 1.0;
 const MIN_SOLVES_FOR_REGRESSION: usize = 3;
-/// A new solve is ignored unless an encoder moved at least this many counts
-/// since the last stored solve (0.5% of a revolution).
-const MIN_COUNT_CHANGE: i64 = COUNTS_PER_REV / 200;
+/// A new solve is ignored unless an encoder moved at least this fraction of a full rotation since last solve.
+const MIN_COUNT_CHANGE_FRACTION: i64 = 200;
 
 // ---------------------------------------------------------------------------
 // Data types.
@@ -183,14 +175,14 @@ fn push_bounded<T>(buffer: &mut VecDeque<T>, max_len: usize, element: T) {
 }
 
 /// Encoder counts to degrees of rotation.
-fn counts_to_deg(counts: i64) -> f64 {
-    counts as f64 * 360.0 / COUNTS_PER_REV as f64
+fn counts_to_deg(counts: i64, counts_per_rev: i64) -> f64 {
+    counts as f64 * 360.0 / counts_per_rev as f64
 }
 
 /// Shortest distance between two wrapped counts (3999 and 1 are 2 apart).
-fn circular_diff(a: i64, b: i64) -> i64 {
-    let d = (a - b).rem_euclid(COUNTS_PER_REV);
-    d.min(COUNTS_PER_REV - d)
+fn circular_diff(a: i64, b: i64, counts_per_rev: i64) -> i64 {
+    let d = (a - b).rem_euclid(counts_per_rev);
+    d.min(counts_per_rev - d)
 }
 
 fn make_pin(gpio: &Gpio, pin: u8) -> InputPin {
@@ -214,6 +206,9 @@ pub struct CedarImuWrapper {
     /// Parked here by `new()`, then moved out into the interrupt thread by
     /// `start()`. After that this is `None`. Order: A clk, A dt, B clk, B dt.
     pins: Mutex<Option<(Gpio, [InputPin; 4])>>,
+    /// Counts per revolution, defined in the config file
+    counts_per_rev: Arc<i64>,
+    min_count_change: Arc<i64>,
     /// Written by the interrupt thread, read by the trait methods.
     movement: Arc<Mutex<MovementState>>,
     /// Front is new, back is old.
@@ -231,15 +226,28 @@ pub struct CedarImuWrapper {
 impl CedarImuWrapper {
     pub fn new(engine: Arc<Imu>, model_name: String) -> Self {
         let gpio = Gpio::new().expect("Couldn't init a gpio");
+
+        // read toml config file to get pins, if can't panic .expect
+        let mut file = File::open("/etc/encoders.toml").expect("Could not find encoder config file - check /etc/encoders.toml exists");
+        let mut main_table = String::new();
+        file.read_to_string(&mut main_table).expect("Could not read encoder config file - check that /etc/encoders.toml is a proper text file");
+        let main_table = main_table.parse::<Table>().expect("Could not parse encoder config file - ensure that /etc/encoders.toml is a properly formatted toml file");
+        let config = main_table["encoders"].as_table().expect("Could not find \"encoders\" table in config file");
+
         let pins = [
-            make_pin(&gpio, ENCODER_PINS.0),
-            make_pin(&gpio, ENCODER_PINS.1),
-            make_pin(&gpio, ENCODER_PINS.2),
-            make_pin(&gpio, ENCODER_PINS.3),
+            make_pin(&gpio, config["ENCODER_1_A"].as_integer().expect("ENCODER_1_A not a valid int") as u8),
+            make_pin(&gpio, config["ENCODER_1_B"].as_integer().expect("ENCODER_1_B not a valid int") as u8),
+            make_pin(&gpio, config["ENCODER_2_A"].as_integer().expect("ENCODER_2_A not a valid int") as u8),
+            make_pin(&gpio, config["ENCODER_2_B"].as_integer().expect("ENCODER_2_B not a valid int") as u8),
         ];
+
+        let counts_per_rev = config["ENCODER_COUNTS_PER_REV"].as_integer().expect("ENCODER_COUNTS_PER_REV not a valid int");
+        let min_count_change = counts_per_rev / MIN_COUNT_CHANGE_FRACTION;
 
         Self {
             pins: Mutex::new(Some((gpio, pins))),
+            counts_per_rev: Arc::new(counts_per_rev),
+            min_count_change: Arc::new(min_count_change),
             movement: Arc::new(Mutex::new(MovementState::default())),
             platesolve_data: Mutex::new(VecDeque::with_capacity(
                 REGRESSION_DATA_LEN,
@@ -276,8 +284,8 @@ impl CedarImuWrapper {
         let points: Vec<CalibrationPoint> = solves
             .iter()
             .map(|solve| CalibrationPoint {
-                encoder_az_deg: counts_to_deg(solve.encoder_a_count),
-                encoder_alt_deg: counts_to_deg(solve.encoder_b_count),
+                encoder_az_deg: counts_to_deg(solve.encoder_a_count, *self.counts_per_rev),
+                encoder_alt_deg: counts_to_deg(solve.encoder_b_count, *self.counts_per_rev),
                 true_az_deg: solve.platesolve_result.azimuth,
                 true_alt_deg: solve.platesolve_result.altitude,
                 true_zenith_roll_deg: solve.platesolve_result.zenith_roll_angle,
@@ -452,8 +460,8 @@ impl ImuTrait for CedarImuWrapper {
             );
             return;
         };
-        let a = a.rem_euclid(COUNTS_PER_REV);
-        let b = b.rem_euclid(COUNTS_PER_REV);
+        let a = a.rem_euclid(*self.counts_per_rev);
+        let b = b.rem_euclid(*self.counts_per_rev);
 
         let mut solves = self
             .platesolve_data
@@ -462,8 +470,8 @@ impl ImuTrait for CedarImuWrapper {
 
         // Ignore the solve if neither encoder moved enough since the last one.
         if let Some(latest) = solves.front() {
-            if circular_diff(latest.encoder_a_count, a) < MIN_COUNT_CHANGE
-                && circular_diff(latest.encoder_b_count, b) < MIN_COUNT_CHANGE
+            if circular_diff(latest.encoder_a_count, a, *self.counts_per_rev) < *self.min_count_change
+                && circular_diff(latest.encoder_b_count, b, *self.counts_per_rev) < *self.min_count_change
             {
                 return;
             }
@@ -512,7 +520,7 @@ impl ImuTrait for CedarImuWrapper {
         };
 
         let (azimuth, altitude) =
-            model.predict(counts_to_deg(a), counts_to_deg(b));
+            model.predict(counts_to_deg(a, *self.counts_per_rev), counts_to_deg(b, *self.counts_per_rev));
         Ok(HorizonCoordinates {
             zenith_roll_angle: model.zenith_roll_deg,
             altitude,
@@ -566,7 +574,7 @@ impl ImuTrait for CedarImuWrapper {
             return Err(failed_precondition("No encoder readings yet"));
         };
 
-        let deg_per_count = 360.0 / COUNTS_PER_REV as f64;
+        let deg_per_count = 360.0 / *self.counts_per_rev as f64;
         Ok((
             ImuState {
                 timestamp: now,
@@ -1138,7 +1146,8 @@ mod tests {
 
     #[test]
     fn circular_diff_wraps_around() {
-        assert_eq!(circular_diff(COUNTS_PER_REV - 1, 1), 2);
-        assert_eq!(circular_diff(10, 10), 0);
+        let counts_per_rev = 4000;
+        assert_eq!(circular_diff(counts_per_rev - 1, 1, counts_per_rev), 2);
+        assert_eq!(circular_diff(10, 10, counts_per_rev), 0);
     }
 }

@@ -16,3 +16,4 @@ rppal = { version = "0.22.1", features = ["embedded-hal"] }
 olive-imu = { git = "https://github.com/oakamil/olive-solve.git" }
 nalgebra = "0.35.0"
 quadrature-decoder = "0.2.0"
+toml = "1.2.3"
