@@ -120,6 +120,7 @@ async fn test_python_solver_consistency_with_testdata() {
             .map(|coord| CelestialCoord {
                 ra: coord.ra,
                 dec: coord.dec,
+                epoch: None,
             })
             .collect();
         extension.target_sky_coord = Some(target_sky_coords);
