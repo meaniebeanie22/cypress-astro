@@ -244,6 +244,8 @@ impl CedarImuWrapper {
         let counts_per_rev = config["ENCODER_COUNTS_PER_REV"].as_integer().expect("ENCODER_COUNTS_PER_REV not a valid int");
         let min_count_change = counts_per_rev / MIN_COUNT_CHANGE_FRACTION;
 
+        log::info!("Set up encoder tracking");
+
         Self {
             pins: Mutex::new(Some((gpio, pins))),
             counts_per_rev: Arc::new(counts_per_rev),

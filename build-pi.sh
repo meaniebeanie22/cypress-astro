@@ -31,3 +31,4 @@ docker run --rm -i "${TTY[@]}" \
 
 echo
 echo "Output: $HERE/target-pi/aarch64-unknown-linux-gnu/{debug,release}/"
+patchelf --set-interpreter /lib/ld-linux-aarch64.so.1 $HERE/target-pi/aarch64-unknown-linux-gnu/release/cypress-server
